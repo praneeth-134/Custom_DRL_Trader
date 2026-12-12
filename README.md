@@ -67,7 +67,6 @@ streamlit run dashboard/app.py
 - Yahoo only serves about 60 days of 5-minute data, so the test window is around 9 trading days. One run is a small sample; compare several `--seed` values before drawing conclusions.
 - Judge the agent against buy & hold on risk-adjusted metrics (Sharpe, drawdown), not only total return. In a strong rally, a half-invested agent will trail buy & hold on raw return.
 - `--synthetic` data has a planted momentum signal. It shows the pipeline *can* learn when a signal exists. It is not evidence of real-market alpha.
-- See [`FIXES.md`](FIXES.md) for the code review: every bug found in the previous version and why the old agent earned about 0%.
 
 ## Project structure
 ```
@@ -79,7 +78,6 @@ agents/
   synthetic_data.py       offline test data
 sentiment/                FinBERT headline sentiment pipeline
 dashboard/app.py          Streamlit dashboard
-FIXES.md                  bug list
 ```
 
 ## Team
