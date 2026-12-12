@@ -70,13 +70,14 @@ if page == "Introduction":
     st.header("Project Overview")
     st.markdown("""
     A **Deep Reinforcement Learning** agent allocates capital across several stocks using
-    5-minute bars, technical indicators (RSI, MACD, Bollinger Bands, OBV) and, separately,
-    financial-news sentiment scored with **FinBERT**.
+    hourly bars and technical indicators (RSI, MACD, Bollinger Bands, OBV), deciding once a day.
+    Financial-news sentiment is scored separately with **FinBERT**.
 
     **Agent:** custom TensorFlow actor-critic (TD3-style: twin critics, target networks,
     target-policy smoothing, delayed actor updates, experience replay).
-    **Evaluation:** chronological train / validation / test split; the agent is compared
-    with an equal-weight buy-and-hold portfolio on data it never trained on, after costs.
+    **Evaluation:** chronological train / validation / test split. On data it never trained on,
+    the agent is compared, after costs, with buy & hold and with a passive portfolio holding
+    the same average fraction in stocks.
     """)
     with st.expander("Team & contributions"):
         st.markdown("""

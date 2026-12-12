@@ -3,8 +3,9 @@ train.py - end-to-end: fetch data -> split -> train -> evaluate on unseen data
 -> compare with buy & hold -> save model + dashboard CSVs.
 
 Examples (run from the repo root):
-    python agents/train.py                              # real data from Yahoo (5m, last 60 days)
-    python agents/train.py --episodes 150 --seed 7
+    python agents/train.py                              # real data from Yahoo (1h bars, last 2 years)
+    python agents/train.py --csv-dir data               # re-use downloaded CSVs
+    python agents/train.py --seeds 1 --seed 7           # single agent, other seed
     python agents/train.py --synthetic --episodes 60     # offline smoke test, no internet
 """
 
@@ -28,17 +29,27 @@ from metrics import summarize, sharpe_of  # noqa: E402
 def parse_args():
     p = argparse.ArgumentParser(description="Train the DRL trading agent")
     p.add_argument("--tickers", nargs="+", default=["AAPL", "GOOGL", "MSFT", "TSLA", "AMZN"])
-    p.add_argument("--interval", default="5m")
-    p.add_argument("--period", default="60d")
+    p.add_argument("--interval", default="1h")
+    p.add_argument("--period", default="730d", help="Yahoo limits: 5m -> 60d, 1h -> 730d")
     p.add_argument("--episodes", type=int, default=120)
-    p.add_argument("--episode-length", type=int, default=390, help="steps per training episode (390 = 5 days of 5m bars)")
-    p.add_argument("--window", type=int, default=12)
-    p.add_argument("--decision-interval", type=int, default=6, help="bars between decisions (6 x 5m = 30 min)")
-    p.add_argument("--band", type=float, default=0.02, help="skip rebalances smaller than this weight change")
+    p.add_argument("--episode-length", type=int, default=700, help="bars per training episode (700 = ~100 trading days of 1h bars)")
+    p.add_argument("--window", type=int, default=7, help="bars of history in the state (7 = one day of 1h bars)")
+    p.add_argument("--decision-interval", type=int, default=7, help="bars between decisions (7 x 1h = once a day)")
+    p.add_argument("--band", type=float, default=0.05, help="skip rebalances smaller than this weight change")
     p.add_argument("--max-alloc", type=float, default=0.2)
     p.add_argument("--fee", type=float, default=0.0005)
     p.add_argument("--slippage", type=float, default=0.0005)
     p.add_argument("--gamma", type=float, default=0.95)
+    p.add_argument("--turnover-penalty", type=float, default=0.01,
+                   help="extra reward cost per unit of turnover (e.g. 0.002 = 0.2%% of traded value)")
+    p.add_argument("--smoothing", type=float, default=0.0,
+                   help="0 = jump to target weights; 0.7 = move 30%% of the way each decision")
+    p.add_argument("--reward", choices=["absolute", "relative"], default="absolute",
+                   help="relative = portfolio return minus equal-weight market return")
+    p.add_argument("--weight-decay", type=float, default=0.0, help="AdamW weight decay (regularisation)")
+    p.add_argument("--seeds", type=int, default=3, help="train N agents and average their actions")
+    p.add_argument("--select-metric", choices=["sharpe", "excess"], default="sharpe",
+                   help="validation metric for checkpoint selection")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--synthetic", action="store_true", help="use synthetic data (offline test)")
     p.add_argument("--csv-dir", default=None, help="load raw CSVs cached by a previous run")
@@ -66,9 +77,32 @@ def make_env(split, scaler, args, train=False):
         max_alloc_per_asset=args.max_alloc,
         rebalance_band=args.band,
         decision_interval=args.decision_interval,
+        turnover_penalty=args.turnover_penalty if train else 0.0,
+        action_smoothing=args.smoothing,
+        reward_mode=args.reward,
         episode_length=args.episode_length if train else None,
         random_start=train,
     )
+
+
+class Ensemble:
+    """Averages the deterministic actions of several independently trained agents."""
+
+    def __init__(self, agents):
+        self.agents = agents
+
+    def act(self, state, add_noise=False):
+        return np.mean([a.act(state, add_noise=False) for a in self.agents], axis=0).astype(np.float32)
+
+    def run_episode(self, env, add_noise=False):
+        s, _ = env.reset()
+        infos, done = [], False
+        while not done:
+            a = self.act(s)
+            s, r, term, trunc, info = env.step(a)
+            infos.append(dict(info, reward=r, action=a))
+            done = term or trunc
+        return env.net_worths, infos
 
 
 def evaluate(agent, env, interval, name):
@@ -78,7 +112,22 @@ def evaluate(agent, env, interval, name):
                             fees=env.total_fees, name=f"DRL agent ({name})")
     bh = env.buy_and_hold_curve()
     bh_stats = summarize(bh, interval, ts, name=f"Buy & hold ({name})")
-    return agent_stats, bh_stats, curve, bh, infos
+
+    # Fair baseline: a passive equal-weight portfolio holding the SAME average
+    # fraction in stocks as the agent. Beating buy & hold in a falling market
+    # just by holding more cash is not skill; beating this row is.
+    invested = float(np.mean([i["weights"].sum() for i in infos]))
+    curve = list(curve)
+    full = env.n_assets * env.max_alloc_per_asset
+    const_action = np.full(env.n_assets, 2 * min(invested / full, 1.0) - 1, dtype=np.float32)
+    env.reset()
+    done = False
+    while not done:
+        *_, term, trunc, _ = env.step(const_action)
+        done = term or trunc
+    passive_stats = summarize(env.net_worths, interval, env.timestamps_seen, n_trades=env.n_trades,
+                              fees=env.total_fees, name=f"Passive {invested:.0%} invested ({name})")
+    return agent_stats, bh_stats, passive_stats, curve, bh, infos
 
 
 def main():
@@ -105,25 +154,40 @@ def main():
     test_env = make_env(test_d, scaler, args)
 
     steps_per_episode = args.episode_length // args.decision_interval
-    agent = ActorCriticAgent(train_env, gamma=args.gamma, seed=args.seed,
-                             warm_up=min(2000, steps_per_episode * 5))
-    model_dir = os.path.join(args.out_dir, "models", "latest")
-    print(f"State size {agent.state_size}, action size {agent.action_size}")
-    print("=" * 70)
+    model_root = os.path.join(args.out_dir, "models", "latest")
+    bh_val = np.asarray(val_env.buy_and_hold_curve())
 
-    net_worths, returns, history = agent.train(
-        episodes=args.episodes, val_env=val_env, eval_every=5,
-        checkpoint_dir=model_dir, metric_fn=lambda c: sharpe_of(c, args.interval))
-    agent.save(model_dir)
-    scaler.save(os.path.join(model_dir, "scaler.json"))
-    with open(os.path.join(model_dir, "run_config.json"), "w") as f:
+    def metric(curve):
+        if args.select_metric == "excess":     # log return over buy & hold, same period
+            return float(np.log(curve[-1] / curve[0]) - np.log(bh_val[-1] / bh_val[0]))
+        return sharpe_of(curve, args.interval)
+
+    agents = []
+    for k in range(args.seeds):
+        seed = args.seed + k
+        agent = ActorCriticAgent(train_env, gamma=args.gamma, seed=seed,
+                                 weight_decay=args.weight_decay,
+                                 warm_up=min(2000, steps_per_episode * 5))
+        model_dir = model_root if args.seeds == 1 else os.path.join(model_root, f"seed_{seed}")
+        print(f"[agent {k + 1}/{args.seeds}] seed {seed}, state size {agent.state_size}, "
+              f"action size {agent.action_size}")
+        print("=" * 70)
+        net_worths, returns, history = agent.train(
+            episodes=args.episodes, val_env=val_env, eval_every=5,
+            checkpoint_dir=model_dir, metric_fn=metric)
+        agent.save(model_dir)
+        agents.append(agent)
+    os.makedirs(model_root, exist_ok=True)
+    scaler.save(os.path.join(model_root, "scaler.json"))
+    with open(os.path.join(model_root, "run_config.json"), "w") as f:
         json.dump(vars(args) | {"assets": list(data)}, f, indent=2, default=str)
+    agent = agents[0] if len(agents) == 1 else Ensemble(agents)
 
     # ---------------- evaluation on data the agent never trained on ----------------
     rows = []
     for nm, env in (("val", val_env), ("test", test_env)):
-        a_stats, b_stats, curve, bh, infos = evaluate(agent, env, args.interval, nm)
-        rows += [a_stats, b_stats]
+        a_stats, b_stats, p_stats, curve, bh, infos = evaluate(agent, env, args.interval, nm)
+        rows += [a_stats, p_stats, b_stats]
         if nm == "test":
             test_curve, test_bh, test_infos = curve, bh, infos
     summary = pd.DataFrame(rows)

@@ -75,6 +75,7 @@ class ActorCriticAgent:
         expl_noise_final=0.05,
         target_noise=0.2,
         noise_clip=0.5,
+        weight_decay=0.0,
         seed=42,
     ):
         self.env = env
@@ -91,7 +92,7 @@ class ActorCriticAgent:
                            buffer_size=buffer_size, batch_size=batch_size, warm_up=warm_up,
                            policy_delay=policy_delay, expl_noise=expl_noise,
                            expl_noise_final=expl_noise_final, target_noise=target_noise,
-                           noise_clip=noise_clip, seed=seed)
+                           noise_clip=noise_clip, weight_decay=weight_decay, seed=seed)
 
         self.rng = np.random.default_rng(seed)
         tf.random.set_seed(seed)
@@ -106,9 +107,14 @@ class ActorCriticAgent:
         self.target_critic1.set_weights(self.critic1.get_weights())
         self.target_critic2.set_weights(self.critic2.get_weights())
 
-        self.actor_optimizer = tf.keras.optimizers.Adam(actor_lr)
-        self.critic1_optimizer = tf.keras.optimizers.Adam(critic_lr, clipnorm=1.0)
-        self.critic2_optimizer = tf.keras.optimizers.Adam(critic_lr, clipnorm=1.0)
+        # AdamW (decoupled weight decay) = L2-style regularisation against overfitting
+        def opt(lr, **kw):
+            if weight_decay > 0:
+                return tf.keras.optimizers.AdamW(lr, weight_decay=weight_decay, **kw)
+            return tf.keras.optimizers.Adam(lr, **kw)
+        self.actor_optimizer = opt(actor_lr)
+        self.critic1_optimizer = opt(critic_lr, clipnorm=1.0)
+        self.critic2_optimizer = opt(critic_lr, clipnorm=1.0)
 
         self.replay_buffer = ReplayBuffer(buffer_size, self.state_size, self.action_size)
         self.total_updates = 0

@@ -224,6 +224,9 @@ class ShortTermDynamicTrader(gym.Env):
         max_alloc_per_asset=0.2,
         rebalance_band=0.02,
         decision_interval=6,
+        turnover_penalty=0.0,
+        action_smoothing=0.0,
+        reward_mode="absolute",
         episode_length=None,
         random_start=True,
     ):
@@ -237,6 +240,11 @@ class ShortTermDynamicTrader(gym.Env):
         self.max_alloc_per_asset = max_alloc_per_asset
         self.rebalance_band = rebalance_band
         self.decision_interval = max(1, int(decision_interval))
+        self.turnover_penalty = turnover_penalty      # extra reward cost per unit of turnover
+        self.action_smoothing = action_smoothing      # 0 = jump to target, 0.7 = move 30% of the way
+        if reward_mode not in ("absolute", "relative"):
+            raise ValueError("reward_mode must be 'absolute' or 'relative'")
+        self.reward_mode = reward_mode                # relative = return minus equal-weight market return
         self.episode_length = episode_length
         self.random_start = random_start
 
@@ -299,7 +307,11 @@ class ShortTermDynamicTrader(gym.Env):
 
         # 1) Rebalance to target weights at the open of bar t.
         nw_open = self.cash + (self.units * open_px).sum()
-        target_val = self.action_to_weights(action) * nw_open
+        target_w = self.action_to_weights(action)
+        if self.action_smoothing > 0:
+            current_w = self.units * open_px / nw_open
+            target_w = self.action_smoothing * current_w + (1 - self.action_smoothing) * target_w
+        target_val = target_w * nw_open
         delta = target_val - self.units * open_px
         delta[np.abs(delta) < self.rebalance_band * nw_open] = 0.0   # no-trade band
 
@@ -337,7 +349,13 @@ class ShortTermDynamicTrader(gym.Env):
             net_worth = self.cash + (self.units * close_px).sum()
             self.net_worths.append(net_worth)
             self.timestamps_seen.append(self.timestamps[k])
-        reward = 100.0 * float(np.log(net_worth / self.prev_net_worth))
+        log_ret = float(np.log(net_worth / self.prev_net_worth))
+        reward = 100.0 * log_ret
+        if self.reward_mode == "relative":
+            # equal-weight market return over the same bars (previous close -> last close)
+            mkt = float(np.log(np.mean(self.closes[last - 1] / self.closes[self.t - 1])))
+            reward = 100.0 * (log_ret - mkt)
+        reward -= 100.0 * self.turnover_penalty * turnover / nw_open
         self.prev_net_worth = net_worth
         ts = self.timestamps[last - 1]
         self.t = last
