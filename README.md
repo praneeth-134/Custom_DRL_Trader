@@ -71,23 +71,29 @@ streamlit run dashboard/app.py
 
 ## Results (AAPL, GOOGL, MSFT, TSLA, AMZN; 1h bars, Jan 2024 – Dec 2026)
 
-Settings were chosen on the validation period only. The test period (Jul 10 – Dec 11, 2026) was evaluated once.
+Settings were chosen on the validation period only. Below are two independent full runs of
+`python agents/train.py --csv-dir data` (3-seed ensemble each), on different machines.
 
-| Test period | Return | Volatility | Sharpe | Max drawdown | Trades | Fees |
-|---|---|---|---|---|---|---|
-| **DRL agent** (3-seed ensemble) | **−0.26%** | 14.4% | **−0.04** | **−6.2%** | 83 | $284 |
-| Passive, 50% invested (same exposure) | −1.54% | 13.7% | −0.27 | −6.3% | 5 | $25 |
-| Buy & hold, 100% invested | −3.06% | 27.0% | −0.27 | −12.0% | – | – |
+| | Run 1 | Run 2 | Passive, same exposure (~50%) | Buy & hold |
+|---|---|---|---|---|
+| Validation return (Feb – Jul 2026) | +4.6% | +5.4% | +1.7% | +3.5% |
+| Validation Sharpe | 0.96 | 1.08 | 0.37 | 0.36 |
+| **Test return** (Jul 10 – Dec 11, 2026) | **−0.3%** | **−2.8%** | −1.5% | −3.1% |
+| Test max drawdown | −6.2% | −6.7% | −6.3% | −12.0% |
+| Test fees | $284 | $376 | $25 | – |
 
-On validation (Feb – Jul 2026) the agent made +4.6% vs +1.8% for the same-exposure passive portfolio and +3.5% for buy & hold.
+**Reading this honestly:**
+- On validation, the agent clearly beats both baselines in both runs. But validation is also used to pick checkpoints, so it is optimistic.
+- On the untouched test period, one run beat the same-exposure passive portfolio and one didn't. So there is **no reliable stock-picking edge** yet.
+- What *is* robust: compared with buy & hold, the agent roughly halves volatility and drawdown at a similar return, and trading costs went from ~$10k to ~$300 per test period.
 
-What made the difference (validation averages over seeds):
+What changed things most (validation averages over seeds):
 - **Hourly → daily decisions** and a 5% no-trade band. Deciding every hour cost about $10k in fees per test period.
-- **Turnover penalty**: the agent beat buy & hold on validation with all 4 seeds tested, versus 1 of 2 without it.
+- **Turnover penalty** in the training reward: the agent beat buy & hold on validation with all 4 seeds tested, versus 1 of 2 without it.
 - **Seed ensemble**: individual seeds ranged from +2.3% to +5.9% on validation; averaging their actions is more stable.
 
 ## Honest notes on performance
-- Two periods of about five months each is a small sample. The edge over the passive portfolio (about 1–3 points) is encouraging, but not statistically proven.
+- Results vary between runs (and slightly between CPUs), so always compare several runs or seeds.
 - Compare the agent with the **same-exposure passive row**, not only with buy & hold. In a falling market, any half-invested strategy beats buy & hold.
 - Simple timing rules (momentum, reversal) lose to buy & hold on this data after costs. Any edge here is small, and trading costs decide most of the outcome.
 - `--synthetic` data has a planted momentum signal. It only shows the pipeline *can* learn when a signal exists.
@@ -113,4 +119,5 @@ dashboard/app.py          Streamlit dashboard
 ## Future work
 - Feed the (lagged) sentiment features into the agent's state (`sentiment/f_sentiment_module.py` already aligns them to bars).
 - Walk-forward evaluation across several periods.
+- Daily bars over 10+ years: far more training data than 2 years of hourly bars.
 - Paper trading with a live data feed.
