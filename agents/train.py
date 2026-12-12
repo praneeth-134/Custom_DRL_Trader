@@ -1,0 +1,159 @@
+"""
+train.py - end-to-end: fetch data -> split -> train -> evaluate on unseen data
+-> compare with buy & hold -> save model + dashboard CSVs.
+
+Examples (run from the repo root):
+    python agents/train.py                              # real data from Yahoo (5m, last 60 days)
+    python agents/train.py --episodes 150 --seed 7
+    python agents/train.py --synthetic --episodes 60     # offline smoke test, no internet
+"""
+
+import argparse
+import json
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+
+from trading_env import (FeatureScaler, ShortTermDynamicTrader, add_indicators,  # noqa: E402
+                         align_assets, fetch_intraday, load_csv_dir, split_by_time)
+from metrics import summarize, sharpe_of  # noqa: E402
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Train the DRL trading agent")
+    p.add_argument("--tickers", nargs="+", default=["AAPL", "GOOGL", "MSFT", "TSLA", "AMZN"])
+    p.add_argument("--interval", default="5m")
+    p.add_argument("--period", default="60d")
+    p.add_argument("--episodes", type=int, default=120)
+    p.add_argument("--episode-length", type=int, default=390, help="steps per training episode (390 = 5 days of 5m bars)")
+    p.add_argument("--window", type=int, default=12)
+    p.add_argument("--decision-interval", type=int, default=6, help="bars between decisions (6 x 5m = 30 min)")
+    p.add_argument("--band", type=float, default=0.02, help="skip rebalances smaller than this weight change")
+    p.add_argument("--max-alloc", type=float, default=0.2)
+    p.add_argument("--fee", type=float, default=0.0005)
+    p.add_argument("--slippage", type=float, default=0.0005)
+    p.add_argument("--gamma", type=float, default=0.95)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--synthetic", action="store_true", help="use synthetic data (offline test)")
+    p.add_argument("--csv-dir", default=None, help="load raw CSVs cached by a previous run")
+    p.add_argument("--out-dir", default=ROOT)
+    return p.parse_args()
+
+
+def load_data(args):
+    if args.synthetic:
+        from synthetic_data import make_synthetic
+        raw = make_synthetic(seed=args.seed)
+        return align_assets({k: add_indicators(v) for k, v in raw.items()})
+    if args.csv_dir:
+        return load_csv_dir(args.csv_dir, args.tickers, args.interval)
+    return fetch_intraday(args.tickers, interval=args.interval, period=args.period,
+                          cache_dir=os.path.join(args.out_dir, "data"))
+
+
+def make_env(split, scaler, args, train=False):
+    return ShortTermDynamicTrader(
+        split, scaler,
+        window_size=args.window,
+        transaction_cost_pct=args.fee,
+        slippage_pct=args.slippage,
+        max_alloc_per_asset=args.max_alloc,
+        rebalance_band=args.band,
+        decision_interval=args.decision_interval,
+        episode_length=args.episode_length if train else None,
+        random_start=train,
+    )
+
+
+def evaluate(agent, env, interval, name):
+    curve, infos = agent.run_episode(env, add_noise=False)
+    ts = env.timestamps_seen                     # one per bar (curve has 1 + n_bars points)
+    agent_stats = summarize(curve, interval, ts, n_trades=infos[-1]["n_trades"],
+                            fees=env.total_fees, name=f"DRL agent ({name})")
+    bh = env.buy_and_hold_curve()
+    bh_stats = summarize(bh, interval, ts, name=f"Buy & hold ({name})")
+    return agent_stats, bh_stats, curve, bh, infos
+
+
+def main():
+    args = parse_args()
+    np.random.seed(args.seed)
+    from actor_critic_agent import ActorCriticAgent  # import TF only after arg parsing
+
+    print("=" * 70)
+    print("Loading data ...")
+    data = load_data(args)
+    if not data:
+        sys.exit("No data. Check your internet connection / tickers, or use --synthetic.")
+    n = len(next(iter(data.values())))
+    print(f"{len(data)} assets x {n} aligned bars: {list(data)}")
+
+    train_d, val_d, test_d = split_by_time(data)
+    for nm, d in (("train", train_d), ("val", val_d), ("test", test_d)):
+        idx = next(iter(d.values())).index
+        print(f"  {nm:5s}: {len(idx):5d} bars  {idx[0]}  ->  {idx[-1]}")
+
+    scaler = FeatureScaler().fit(train_d)              # fit on TRAIN only
+    train_env = make_env(train_d, scaler, args, train=True)
+    val_env = make_env(val_d, scaler, args)
+    test_env = make_env(test_d, scaler, args)
+
+    steps_per_episode = args.episode_length // args.decision_interval
+    agent = ActorCriticAgent(train_env, gamma=args.gamma, seed=args.seed,
+                             warm_up=min(2000, steps_per_episode * 5))
+    model_dir = os.path.join(args.out_dir, "models", "latest")
+    print(f"State size {agent.state_size}, action size {agent.action_size}")
+    print("=" * 70)
+
+    net_worths, returns, history = agent.train(
+        episodes=args.episodes, val_env=val_env, eval_every=5,
+        checkpoint_dir=model_dir, metric_fn=lambda c: sharpe_of(c, args.interval))
+    agent.save(model_dir)
+    scaler.save(os.path.join(model_dir, "scaler.json"))
+    with open(os.path.join(model_dir, "run_config.json"), "w") as f:
+        json.dump(vars(args) | {"assets": list(data)}, f, indent=2, default=str)
+
+    # ---------------- evaluation on data the agent never trained on ----------------
+    rows = []
+    for nm, env in (("val", val_env), ("test", test_env)):
+        a_stats, b_stats, curve, bh, infos = evaluate(agent, env, args.interval, nm)
+        rows += [a_stats, b_stats]
+        if nm == "test":
+            test_curve, test_bh, test_infos = curve, bh, infos
+    summary = pd.DataFrame(rows)
+
+    pd.set_option("display.width", 160)
+    print("\n" + "=" * 70)
+    print("OUT-OF-SAMPLE RESULTS (deterministic policy, after costs)")
+    print("=" * 70)
+    print(summary.round(3).to_string(index=False))
+
+    # ---------------- dashboard CSVs ----------------
+    out = os.path.join(args.out_dir, "dashboard_data")
+    os.makedirs(out, exist_ok=True)
+    pd.DataFrame(history).to_csv(os.path.join(out, "training_summary.csv"), index=False)
+    summary.to_csv(os.path.join(out, "test_summary.csv"), index=False)
+
+    log = []
+    for k, info in enumerate(test_infos):
+        row = {"timestamp": info["timestamp"], "step": k, "net_worth": info["net_worth"],
+               "benchmark_net_worth": test_bh[info["bars_elapsed"]], "cash_balance": info["balance"],
+               "reward": info["reward"]}
+        for i, a in enumerate(test_env.asset_names):
+            row[f"action_{a}"] = float(info["action"][i])
+            row[f"weight_{a}"] = float(info["weights"][i])
+            row[f"value_{a}"] = info["portfolio_composition"][a]
+        log.append(row)
+    pd.DataFrame(log).to_csv(os.path.join(out, "trade_log.csv"), index=False)
+    print(f"\nSaved model -> {model_dir}")
+    print(f"Saved dashboard CSVs -> {out}")
+
+
+if __name__ == "__main__":
+    main()

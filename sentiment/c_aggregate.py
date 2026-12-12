@@ -1,22 +1,17 @@
-# aggregate.py
+# c_aggregate.py
 import pandas as pd
-from b_sentimental_model import analyze_sentiment 
+
+from b_sentimental_model import analyze_sentiment_batch
+
 
 def aggregate_sentiments(news_list):
-    # news_list = [{'date': ..., 'headline': ...}, ...]
+    """news_list = [{'date': ..., 'headline': ...}, ...] -> one row per date."""
     df = pd.DataFrame(news_list)
-    df['sentiment'] = df['headline'].apply(analyze_sentiment)
-    
-    # Extract individual scores
-    df['score'] = df['sentiment'].apply(lambda x: x['score'])
-    df['positive'] = df['sentiment'].apply(lambda x: x['positive'])
-    df['negative'] = df['sentiment'].apply(lambda x: x['negative'])
-
-    # Group by date
-    grouped = df.groupby('date').agg({
-        'score': 'mean',
-        'positive': 'sum',
-        'negative': 'sum',
-    }).reset_index()
-
-    return grouped
+    scores = pd.DataFrame(analyze_sentiment_batch(df["headline"].tolist()))
+    df = pd.concat([df.reset_index(drop=True), scores], axis=1)
+    return df.groupby("date").agg(
+        score=("score", "mean"),
+        positive=("positive", "mean"),   # mean, not sum: sum just counts headlines
+        negative=("negative", "mean"),
+        headline_count=("headline", "count"),
+    ).reset_index()

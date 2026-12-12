@@ -1,34 +1,33 @@
-# pip install feedparser
+# a_fetch_data.py
+"""Fetch recent news headlines per ticker from the Google News RSS feed.
 
-import pandas as pd
+Note: Google News RSS only returns roughly the most recent ~100 items, so it
+cannot backfill months of history - use a short, recent date range.
+"""
+from datetime import datetime
+from urllib.parse import quote_plus
+
 import feedparser
-from datetime import datetime
 
-def load_sp500_ticker_list():
-    url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
-    df = pd.read_html(url)[0]
-    return df["Symbol"].tolist()
-
-from datetime import datetime
 
 def fetch_news_for_ticker(ticker, start_date, end_date):
-    import feedparser
-
-    # Convert to date objects
     if isinstance(start_date, str):
         start_date = datetime.strptime(start_date, "%Y-%m-%d").date()
     if isinstance(end_date, str):
         end_date = datetime.strptime(end_date, "%Y-%m-%d").date()
 
-    feed_url = f"https://news.google.com/rss/search?q={ticker}+stock&hl=en-IN&gl=IN&ceid=IN:en"
+    query = quote_plus(f"{ticker} stock")
+    feed_url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
     feed = feedparser.parse(feed_url)
 
-    news = []
+    news, seen = [], set()
     for entry in feed.entries:
-        pub_date = datetime(*entry.published_parsed[:6]).date()
-        if start_date <= pub_date <= end_date:
-            news.append({
-                "date": pub_date.isoformat(),
-                "headline": entry.title
-            })
+        parsed = entry.get("published_parsed")
+        if not parsed:
+            continue
+        pub_date = datetime(*parsed[:6]).date()
+        title = entry.get("title", "").strip()
+        if start_date <= pub_date <= end_date and title and title not in seen:
+            seen.add(title)
+            news.append({"date": pub_date.isoformat(), "headline": title})
     return news
